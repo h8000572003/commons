@@ -154,10 +154,14 @@ public class SpringSchedulingManager implements ISchedulingManager {
     private final List<Thread> threads = new CopyOnWriteArrayList<>();
 
     public void add(IScheduingCron code) {
-        checkAddable(code);
-        log.info("add task:{} name:{} cron:({})", code.getCode(), code.getName(), code.getCon());
-        this.add(code, new SchedulingCronContextHolderDTO(code, scheduler, applicationContext.getBean(code.getPClass()),
-                myScheduingMonitors, repository, getContext(), configRepository));
+        busy();
+        synchronized (this) {
+            checkAddable(code);
+            log.info("add task:{} name:{} cron:({})", code.getCode(), code.getName(), code.getCon());
+            this.add(code, new SchedulingCronContextHolderDTO(code, scheduler, resolveTask(code),
+                    myScheduingMonitors, repository, getContext(), configRepository));
+            adjustPoolSize();
+        }
     }
 
     protected void add(IScheduingCron code, ISchedulingItemContext schedulingItemContext) {
@@ -165,14 +169,74 @@ public class SpringSchedulingManager implements ISchedulingManager {
     }
 
     public void add(IScheduingDelay code) {
-        checkAddable(code);
-        log.info("add task:{} name:{} cron:({})", code.getCode(), code.getName(), code.getCron());
-        this.add(code, new SchedulingDelayContextHolderDTO(code, scheduler,
-                applicationContext.getBean(code.getPClass()), myScheduingMonitors, repository, getContext(), configRepository));
+        busy();
+        synchronized (this) {
+            checkAddable(code);
+            log.info("add task:{} name:{} cron:({})", code.getCode(), code.getName(), code.getCron());
+            this.add(code, new SchedulingDelayContextHolderDTO(code, scheduler,
+                    resolveTask(code), myScheduingMonitors, repository, getContext(), configRepository));
+            adjustPoolSize();
+        }
     }
 
     protected void add(IScheduingDelay code, ISchedulingItemContext schedulingItemContext) {
         this.map.put(code.getCode(), this.configRepository.newItem(schedulingItemContext));
+    }
+
+    /**
+     * 取得任務實例，預設由 ApplicationContext 依類別取得；子類別可覆寫以提供不在主 Context 的任務（例如外掛）
+     *
+     * @param key 任務
+     * @return 任務實例
+     */
+    protected IScheduingTask resolveTask(IScheduingKey key) {
+        return applicationContext.getBean(key.getPClass());
+    }
+
+    /**
+     * 執行期移除任務，執行中的任務不允許移除，需先中斷或等待完成
+     *
+     * @param code 任務代碼
+     */
+    public void remove(String code) {
+        busy();
+        synchronized (this) {
+            final ISchedulingItemContext item = init(code);
+            if (SchedulingStatusCodes.RUNNNIG.name().equals(item.getStatus())) {
+                throw new ApBusinessException("作業{0}執行中，請先中斷或等待完成後再卸載", code);
+            }
+            if (SchedulingStatusCodes.RUNNABLE.name().equals(item.getStatus())) {
+                item.cancel();
+            }
+            item.destroy();
+            this.map.remove(code);
+            log.info("remove task:{}", code);
+        }
+    }
+
+    /**
+     * 排程器是否已初始化（propertiesChange/up 後為 true，down 後為 false）
+     *
+     * @return 是否已初始化
+     */
+    public boolean isInitialized() {
+        return this.scheduler != null;
+    }
+
+    /**
+     * 任務數增加時擴充執行緒池，只增不減，避免影響執行中的執行緒
+     */
+    private void adjustPoolSize() {
+        final ThreadPoolTaskScheduler current = this.scheduler;
+        if (current == null) {
+            return;
+        }
+        final int required = this.map.size() + this.extractThreadSize + 2;
+        final int corePoolSize = current.getScheduledThreadPoolExecutor().getCorePoolSize();
+        if (required > corePoolSize) {
+            log.info(" Scheduling execute thread size:{} -> {}", corePoolSize, required);
+            current.setPoolSize(required);
+        }
     }
 
     private void checkAddable(IScheduingKey code) {

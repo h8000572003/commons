@@ -180,6 +180,126 @@ class SpringSchedulingManagerBddTest {
 	}
 
 	// ========================================================================
+	// remove / resolveTask / isInitialized（外掛熱拔插）
+	// ========================================================================
+	@Nested
+	@DisplayName("remove(code) 執行期移除任務")
+	class Remove {
+
+		@Test
+		@DisplayName("Given 已排程(RUNNABLE) When remove Then 任務被取消並從清單移除")
+		void givenRunnable_whenRemove_thenRemoved() {
+			crons.add(new FakeCron("A", TaskA.class, NEVER));
+			crons.add(new FakeCron("B", TaskB.class, NEVER));
+			manager.propertiesChange();
+			manager.start("A");
+
+			manager.remove("A");
+
+			assertThat(codes(manager.getTasks())).containsExactly("B");
+			assertThatThrownBy(() -> manager.start("A")).hasMessage("任務不存在A");
+		}
+
+		@Test
+		@DisplayName("Given 閒置(IDLE) When remove Then 從清單移除，可再以相同代碼 add")
+		void givenIdle_whenRemove_thenCanAddAgain() {
+			manager.propertiesChange();
+			manager.add(new FakeDelay("A", TaskA.class, NEVER));
+
+			manager.remove("A");
+			manager.add(new FakeDelay("A", TaskA.class, NEVER));
+
+			assertThat(codes(manager.getTasks())).containsExactly("A");
+		}
+
+		@Test
+		@DisplayName("Given 執行中(RUNNNIG) When remove Then 拒絕且任務仍在")
+		void givenRunning_whenRemove_thenRejected() throws InterruptedException {
+			crons.add(new FakeCron("A", TaskA.class, NEVER));
+			manager.propertiesChange();
+			taskA.blockUntilReleased();
+			manager.runOnce("A");
+			taskA.awaitStarted();
+
+			assertThatThrownBy(() -> manager.remove("A")).isInstanceOf(ApBusinessException.class)
+					.hasMessage("作業A執行中，請先中斷或等待完成後再卸載");
+			assertThat(codes(manager.getTasks())).containsExactly("A");
+		}
+
+		@Test
+		@DisplayName("Given 代碼不存在 When remove Then 拋出任務不存在")
+		void givenNotExists_whenRemove_thenError() {
+			manager.propertiesChange();
+
+			assertThatThrownBy(() -> manager.remove("X")).hasMessage("任務不存在X");
+		}
+
+		@Test
+		@DisplayName("Given 移除後 When up 重建 Then 不受影響（以 repository 為準）")
+		void givenRemoved_whenDownUp_thenRebuildFromRepository() {
+			crons.add(new FakeCron("A", TaskA.class, NEVER));
+			manager.up();
+			manager.add(new FakeCron("B", TaskB.class, NEVER));
+			manager.remove("B");
+
+			manager.down();
+			upWhenThreadsStopped();
+
+			assertThat(codes(manager.getTasks())).containsExactly("A");
+		}
+	}
+
+	@Nested
+	@DisplayName("動態新增時的執行緒池與任務來源")
+	class DynamicAdd {
+
+		@Test
+		@DisplayName("Given 初始化 1 個任務 When 動態新增 3 個 Then 執行緒池擴充為 任務數+extract+2")
+		void givenInit_whenAddMore_thenPoolGrows() throws Exception {
+			crons.add(new FakeCron("A", TaskA.class, NEVER));
+			manager.propertiesChange();
+			int before = getScheduler(manager).getScheduledThreadPoolExecutor().getCorePoolSize();
+
+			manager.add(new FakeCron("B", TaskB.class, NEVER));
+			manager.add(new FakeCron("C", TaskC.class, NEVER));
+			manager.add(new FakeDelay("D", TaskA.class, NEVER));
+
+			assertThat(before).isEqualTo(1 + 2 + 2);
+			assertThat(getScheduler(manager).getScheduledThreadPoolExecutor().getCorePoolSize()).isEqualTo(4 + 2 + 2);
+		}
+
+		@Test
+		@DisplayName("Given 覆寫 resolveTask When add Then 任務實例由覆寫提供，不呼叫 getBean")
+		void givenOverrideResolveTask_whenAdd_thenUseProvidedInstance() {
+			final TaskC external = new TaskC();
+			manager = new SpringSchedulingManager(repository, applicationContext, monitor, properites,
+					configRepository) {
+				@Override
+				protected IScheduingTask resolveTask(IScheduingKey key) {
+					return "EXT".equals(key.getCode()) ? external : super.resolveTask(key);
+				}
+			};
+			manager.propertiesChange();
+
+			manager.add(new FakeDelay("EXT", TaskC.class, NEVER));
+			manager.runOnce("EXT");
+
+			awaitUntil(() -> external.executions.get() == 1);
+			assertThat(taskC.executions.get()).isZero();
+		}
+
+		@Test
+		@DisplayName("isInitialized：初始前 false、propertiesChange 後 true、down 後 false")
+		void isInitializedFollowsLifecycle() {
+			assertThat(manager.isInitialized()).isFalse();
+			manager.propertiesChange();
+			assertThat(manager.isInitialized()).isTrue();
+			manager.down();
+			assertThat(manager.isInitialized()).isFalse();
+		}
+	}
+
+	// ========================================================================
 	// propertiesChange
 	// ========================================================================
 	@Nested

@@ -2,12 +2,11 @@ package io.github.h800572003.log;
 
 import java.io.File;
 import java.nio.charset.Charset;
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import ch.qos.logback.core.rolling.SizeAndTimeBasedFNATP;
 import ch.qos.logback.core.spi.ScanException;
@@ -26,9 +25,9 @@ import ch.qos.logback.core.util.OptionHelper;
 import io.github.h800572003.properties.Code;
 
 public class LogbackConfig {
-	private final Map<String, String> packageNameMap = new HashMap<>();
-	private final Set<String> set = new HashSet<>();
-	private final List<Code> codes = new ArrayList<>();
+	private final Map<String, String> packageNameMap = new ConcurrentHashMap<>();
+	private final Set<String> set = ConcurrentHashMap.newKeySet();
+	private final List<Code> codes = new CopyOnWriteArrayList<>();
 	private boolean additive = false;
 
 	public void setAdditive(boolean additive) {
@@ -63,6 +62,52 @@ public class LogbackConfig {
                 throw new RuntimeException(e);
             }
         }
+	}
+
+	/**
+	 * 執行期登錄並立即建立 appender（供 setup 之後動態加入的作業使用，例如外掛作業）
+	 *
+	 * @param code      LOG 類別代碼（同時為 appender 名稱）
+	 * @param name      顯示名稱
+	 * @param isPackage true 時以 pClass 的 package 為 logger，否則以類別全名
+	 * @param pClass    作業類別
+	 */
+	public synchronized void registerAndSetup(String code, String name, boolean isPackage, Class<?> pClass) {
+		if (this.set.contains(code)) {
+			throw new IllegalStateException("LOG 類別已存在:" + code);
+		}
+		this.register(code, name, isPackage, pClass);
+		final String loggerName = this.packageNameMap.get(code);
+		if (loggerName == null) {
+			return;
+		}
+		try {
+			this.appender(code, loggerName, additive);
+		} catch (ScanException | RuntimeException e) {
+			this.unregister(code);
+			throw new IllegalStateException("建立 LOG appender 失敗:" + code, e);
+		}
+	}
+
+	/**
+	 * 移除 LOG 類別：從 logger 卸下並停止 appender，釋放檔案
+	 *
+	 * @param code LOG 類別代碼
+	 * @return 是否有移除
+	 */
+	public synchronized boolean unregister(String code) {
+		final boolean existed = this.set.remove(code);
+		this.codes.removeIf(i -> code.equals(i.getKey()));
+		final String loggerName = this.packageNameMap.remove(code);
+		if (loggerName != null) {
+			final Logger log = (Logger) LoggerFactory.getLogger(loggerName);
+			final ch.qos.logback.core.Appender<ILoggingEvent> appender = log.getAppender(code);
+			if (appender != null) {
+				log.detachAppender(appender);
+				appender.stop();
+			}
+		}
+		return existed;
 	}
 
 	private void appender(String name, String pClass, boolean additive) throws ScanException {
